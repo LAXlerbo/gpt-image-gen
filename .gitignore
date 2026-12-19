@@ -1,0 +1,19 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# 密钥与本地配置
+*.env
+.env
+*.key
+keychain-backup.txt
+
+# 本地回执/缓存
+.native-gpt-image/
+.subnest-image-gen/
+__pycache__/
+*.pyc
+
+# 媒体源文件（仓库只存 skill 交付资产）
+*.miora
