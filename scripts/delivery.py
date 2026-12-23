@@ -210,15 +210,38 @@ class Receipts:
         self.db = sqlite3.connect(dbfile,timeout=5)
         self.db.execute('PRAGMA secure_delete=ON')
         with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
             self.db.execute('CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, target TEXT, created INTEGER, model TEXT, fmt TEXT, rid TEXT, url TEXT, digest TEXT, frames INTEGER, state TEXT, tries INTEGER DEFAULT 0)')
             self.db.execute('DELETE FROM orders WHERE created<=?',(int(time.time())-TTL,))
+            # v1.1.0 used delivered for both delivery and checked closure. Snapshot
+            # only pre-upgrade candidates; never infer failure from a missing file.
+            if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_receipts'").fetchone():
+                self.db.execute('CREATE TABLE legacy_receipts (id TEXT PRIMARY KEY, created INTEGER NOT NULL)')
+                self.db.execute("INSERT INTO legacy_receipts SELECT id,created FROM orders WHERE state='delivered'")
+            self.db.execute('DELETE FROM legacy_receipts WHERE created<=?', (int(time.time())-TTL,))
+
+    def confirmation(self, dst, digest):
+        """Bind a retry to the last checked closure, never to a successful delivery."""
+        path = os.fsencode(dst)
+        target = hashlib.sha256(path).hexdigest()
+        previous = self.db.execute(
+            'SELECT id,state FROM orders WHERE target=? AND digest=? ORDER BY rowid DESC LIMIT 1',
+            (target, digest)).fetchone()
+        material = digest.encode() + path
+        if previous:
+            if previous[1] != 'closed_checked':
+                raise Stop('同一请求已提交。请核对交付结果、pending 和使用记录，不重复提交。')
+            material += b'\x00checked-retry:' + previous[0].encode()
+        return hashlib.sha256(material).hexdigest()[:16]
 
     def begin(self,dst,model,digest,frames,confirmation):
         tag=confirmation
         target=hashlib.sha256(os.fsencode(dst)).hexdigest()
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
-            if self.db.execute("SELECT 1 FROM orders WHERE id=? OR (state NOT IN ('delivered','different_result') AND (target=? OR digest=?))",(tag,target,digest)).fetchone():
+            if tag != self.confirmation(dst, digest):
+                raise Stop('请求状态已变化，请重新预览并确认。')
+            if self.db.execute("SELECT 1 FROM orders WHERE id=? OR (state NOT IN ('delivered','different_result','closed_checked','closed_result') AND (target=? OR digest=?))",(tag,target,digest)).fetchone():
                 raise Stop('本次确认已使用或存在同内容未结任务。请核对 pending 和使用记录，不重复提交。')
             self.db.execute("INSERT INTO orders VALUES(?,?,?,?,?,'','',?,?,'sending',0)",(tag,target,int(time.time()),model,dst.suffix[1:],digest,frames))
         return tag
@@ -234,7 +257,7 @@ class Receipts:
                 self.db.execute('UPDATE orders SET rid=? WHERE id=?',(rid,tag))
 
     def pending(self):
-        rows=self.db.execute("SELECT id,created,model,fmt,rid,url,state,tries FROM orders WHERE state!='delivered' ORDER BY created DESC")
+        rows=self.db.execute("SELECT id,created,model,fmt,rid,url,state,tries FROM orders WHERE state NOT IN ('delivered','closed_checked','closed_result') ORDER BY created DESC")
         return [dict(receipt=i, time=time.strftime('%Y-%m-%d %H:%M:%S %z',time.localtime(t)),model=m,format=f,request_id=r or None,host=parse_url(u)[0] if u else None,state=s,can_fetch=s=='ready' and bool(u) and n<2) for i,t,m,f,r,u,s,n in rows]
 
     def get(self,tag):
@@ -260,10 +283,26 @@ class Receipts:
         with self.db:
             self.db.execute("UPDATE orders SET state=?,url='' WHERE id=?",(status,tag))
 
-    def resolve(self,tag):
+    def resolve(self, tag, *, legacy_failed=False):
         with self.db:
-            if not self.db.execute("UPDATE orders SET state='delivered',url='' WHERE id=? AND (state NOT IN ('sending','fetching','delivered') OR (state IN ('sending','fetching') AND created<?))",(tag,int(time.time())-900)).rowcount:
-                raise Stop('任务不存在、已关闭或仍在处理中。')
+            self.db.execute('BEGIN IMMEDIATE')
+            if legacy_failed:
+                # Require an explicit per-receipt attestation for ambiguous v1.1.0 rows.
+                changed = self.db.execute("""
+                    UPDATE orders SET state='closed_checked', url=''
+                    WHERE id=? AND state='delivered' AND EXISTS (
+                        SELECT 1 FROM legacy_receipts l
+                        WHERE l.id=orders.id AND l.created=orders.created)
+                """, (tag,)).rowcount
+            else:
+                changed = self.db.execute("""
+                    UPDATE orders SET state=CASE WHEN state='different_result'
+                        THEN 'closed_result' ELSE 'closed_checked' END, url=''
+                    WHERE id=? AND state NOT IN ('sending','fetching','delivered',
+                        'closed_checked','closed_result')
+                """, (tag,)).rowcount
+            if not changed:
+                raise Stop('任务不存在、已关闭、仍在处理中或不符合旧版失败回执条件。')
 
 
 def unpack(row,receipts,tag):

@@ -174,6 +174,8 @@ def options():
     close = sub.add_parser('resolve',allow_abbrev=False)
     close.add_argument('receipt')
     close.add_argument('--checked',action='store_true',required=True)
+    close.add_argument('--legacy-failed', action='store_true',
+                       help='仅限已逐笔确认旧版失败、核账关闭且未交付的回执')
     for op in ('generate','edit','fetch'):
         q = sub.add_parser(op,allow_abbrev=False)
         q.add_argument('--output-dir',type=Path,default=Path.cwd())
@@ -256,7 +258,7 @@ def main():
         emit(pending=Receipts().pending())
         return
     if a.op=='resolve':
-        Receipts().resolve(a.receipt)
+        Receipts().resolve(a.receipt, legacy_failed=a.legacy_failed)
         emit(status='closed',resubmit=False)
         return
     if a.op=='fetch':
@@ -283,14 +285,14 @@ def main():
     Image.init()
     path,body,mime,digest = build(a)
     dst = destination(a.output_dir,a.prefix or 'subnest-'+digest[:10],a.format)
-    confirm = hashlib.sha256(digest.encode()+os.fsencode(dst)).hexdigest()[:16]
+    book = Receipts()
+    confirm = book.confirmation(dst, digest)
     if not a.submit:
         emit(status='preview',model=a.model,format=a.format,frames=(a.num_frames or 9) if a.format=='gif' else None,size=a.size,images=1,refs=len(getattr(a,'image',[])),confirm=confirm,billing='提交后按 SubNest 账户计费。')
         return
     if a.confirm!=confirm:
         raise Decision('clarify','先预览并确认当前任务，参数或文件有变化时需重新确认。')
     token = key()
-    book = Receipts()
     tag = book.begin(dst,a.model,digest,a.num_frames,confirm)
     try:
         rows = call(path,token,body,mime,lambda rid:book.identify(tag,rid))

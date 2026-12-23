@@ -2,7 +2,7 @@
 name: gpt_image_generation
 display_name: 原生 GPT 生图
 display_name_en: Native GPT Image
-version: 1.1.0
+version: 1.1.1
 description: 用户选择原生 GPT 生图、gpt_image_generation 或指定 SubNest 时，完成文生图、参考图头像、遮罩修图、GIF 动图、SVG 矢量源文件交付、查询用量与补领。仅使用用户自己的 SubNest 账户。
 description_zh: 一句话生成高质量插画、头像、GIF 动图、SVG 图标与动画 HTML，也支持参考图改绘与遮罩修图；仅使用你自己的 SubNest 账户。
 description_en: Generate high-quality illustrations, avatars, GIFs, SVG icons and animated HTML from a single sentence, with optional reference images and masks, using your own SubNest account.
@@ -77,3 +77,5 @@ python3 -B "$S/scripts/svg_code.py" '简洁的帆船矢量图标' --prefix boat-
 - 图片地址下载执行 HTTPS、公网地址、跳转次数与文件大小校验，校验失败时报告具体原因（非 HTTPS、私网地址、解析或连接失败、跳转循环、文件超限、链接过期），引导核对使用记录。下载只发 HTTPS GET，不附带账户密钥。`python3 -B "$S/scripts/image_client.py" pending` 查看未结任务，优先补领、不重复生图；`can_fetch` 为真时运行 `python3 -B "$S/scripts/image_client.py" fetch "$ID"`。每笔最多两次补领，仍失败则停止并核对使用记录，不循环重试。
 - 本地 `~/.native-gpt-image` 保存任务摘要、状态、时间、型号、回执及待下载签名链接。仅当前用户使用，非加密存储；成功或关闭即清除链接；超过 24 小时的记录在下次访问回执库时清理，远端链接可能更早过期。下载只发 HTTPS GET，不附带账户密钥。不打印签名链接、密钥、原始响应或素材。没有链接、链接过期或无法安全解析时，停止并引导核账。
 - 售后：通过 [使用记录](https://api.subnest.top/usage) 对照时间、型号与费用。提供脱敏工单摘要：发生时间和时区、型号、交付格式、请求编号（如有）、结果状态；本地编号不是服务端订单号。由用户通过控制台客服渠道提交，参阅 [帮助](https://docs.subnest.top/)。不要发送密钥、签名地址或未授权照片，不承诺退款。仅在用户核对账单并明确放弃补领时执行 `python3 -B "$S/scripts/image_client.py" resolve "$ID" --checked`，仅关闭本地记录，不退款、不重新生成。
+- 核账后重试：仅在用户确认失败未交付、已核账且放弃补领后关闭对应回执。对 1.1.0 已经关闭、被误记为成功的单笔旧回执，须另有该笔失败及关闭的明确记录，才可执行 `python3 -B "$S/scripts/image_client.py" resolve "$ID" --checked --legacy-failed`；禁止批量处理或仅凭文件缺失推断。不得解锁成功交付、不同结果或仍在处理的订单。
+- 关闭不代表授权再次付费。用户明确要求重试时，保持原参数、素材和输出路径重新预览，告知会作为新请求计费，取得本次明确授权后使用新确认码提交一次。不要复用旧码、自动重试或删除回执。离线回归：`python3 -B "$S/scripts/test_checked_retry.py"`。
