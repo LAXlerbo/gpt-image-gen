@@ -11,7 +11,7 @@ import re
 import sys
 
 from delivery import FORMATS, Receipts, deliver, destination, download, unpack
-from wire import HOST, LIMIT, Stop, build_image_params, build_multipart, key, raster, restrict_umask
+from wire import HOST, LIMIT, Stop, build_image_params, build_multipart, size_spec, key, raster, restrict_umask
 
 DEFAULT = 'gpt-image-2.6-flare'
 LINKS = {
@@ -83,7 +83,7 @@ def source(path, mask=False):
 
 
 def build(a):
-    params = build_image_params(a, a.model, a.format)
+    first = None
     files = []
     if a.op=='edit':
         if not 1 <= len(a.image) <= 16:
@@ -100,6 +100,10 @@ def build(a):
             if shape != first or len(data)+sum(len(f[-1]) for f in files)>LIMIT:
                 raise Stop('遮罩与首图尺寸需一致，总量不能超过 32 MiB。')
             files.append(('mask', 'mask.png', 'image/png', data))
+    params = build_image_params(a, a.model, a.format, reference=first)
+    a.output_size = params['size']
+    a.num_frames = params.get('frame_count')
+    a.frame_duration = params.get('frame_duration_ms')
     payload = json.dumps(params, ensure_ascii=False, sort_keys=True).encode()
     digest = hashlib.sha256(payload)
     for field, _, _, data in files:
@@ -115,12 +119,10 @@ def clarify(a):
         raise Decision('clarify', '请提供简短、明确的画面描述。')
     if not re.fullmatch(r'gpt-image-[a-zA-Z0-9_.-]{1,90}',a.model):
         raise Decision('clarify', '请提供模型列表中的完整图像型号。')
-    if a.size!='auto':
-        if not re.fullmatch(r'[1-9]\d{2,3}x[1-9]\d{2,3}',a.size):
-            raise Decision('clarify','请使用宽x高或 auto。')
-        w,h = map(int,a.size.split('x'))
-        if w%16 or h%16 or max(w,h)>3840 or max(w,h)>3*min(w,h) or not 655360<=w*h<=8294400:
-            raise Decision('clarify','请调整尺寸，例如 1024x1024，或选 auto。')
+    try:
+        size_spec(a)
+    except Stop as exc:
+        raise Decision('clarify', str(exc)) from exc
     text = re.sub(r'(?:gif|svg|动画|动图|动态|矢量)(?:的)?\s*(?:风格|效果|质感|风|感|构图|插画风)', '', a.prompt.lower())
     text = re.sub(r'(?:不要|无需|不需要|不是|不做|不用|非)\s*(?:gif|svg|动画|动图|动态|矢量)(?:原文件|文件|格式)?', '', text)
     explicit = set(re.findall(r'(?:导出|输出|保存|交付|格式(?:为)?|生成|需要|我要|做成)\s*(?:为|成)?\s*\.?(png|jpeg|jpg|webp|svg|gif)\b',text,re.ASCII))
@@ -158,8 +160,12 @@ def clarify(a):
         raise Decision('unsupported','GIF 不支持遮罩，请选择保留遮罩还是制作动图。')
     if a.format!='gif' and (a.num_frames is not None or a.frame_duration is not None):
         raise Decision('clarify','帧数和帧时长仅适用于 GIF，请确认需要的格式。')
-    if not 2 <= (9 if a.num_frames is None else a.num_frames) <= 16 or not 20 <= (200 if a.frame_duration is None else a.frame_duration) <= 655350:
-        raise Decision('clarify','GIF 需 2–16 帧，单帧时长为 20–655350 毫秒。')
+    if a.format=='gif':
+        from wire import gif_timing
+        try:
+            gif_timing(a)
+        except Stop as exc:
+            raise Decision('clarify', str(exc)) from exc
     if a.svg_model and (a.format!='svg' or not re.fullmatch(r'[a-zA-Z0-9._-]{1,90}',a.svg_model)):
         raise Decision('clarify','SVG 创作模型仅适用于 SVG 原文件。')
     if a.background=='transparent' and a.format not in ('png','webp'):
@@ -192,7 +198,10 @@ def options():
         q.add_argument('--quality',choices=['auto','low','medium','high','xhigh','max'])
         q.add_argument('--background',choices=['transparent','opaque','auto'])
         q.add_argument('--complexity',choices=['low','medium','high'])
-        q.add_argument('--size',default='1024x1024')
+        q.add_argument('--size', help='宽高均为 16 的倍数；1K/2K/4K 为参考档；auto 交由服务端选择。GIF 未指定画幅时默认 auto')
+        q.add_argument('--gif-max-pixels',type=int,help='本地整段动图总像素预算，按宽×高×帧数×数量检查，不发往服务端')
+        q.add_argument('--resolution')
+        q.add_argument('--image-size', '--image_size', dest='image_size')
         q.add_argument('--n',type=int,choices=[1],default=1)
         q.add_argument('--num-frames',type=int)
         q.add_argument('--frame-duration',type=int)
@@ -203,13 +212,44 @@ def options():
         if op=='edit':
             q.add_argument('--image',type=Path,action='append',required=True)
             q.add_argument('--mask',type=Path)
+    if sys.argv[1:2] in (['edit'], ['generate']):
+        seen = set()
+        for arg in sys.argv[2:]:
+            if arg == '--':
+                break
+            if not arg.startswith('--'):
+                continue
+            name = arg.partition('=')[0].replace('_', '-')
+            if name in seen and name != '--image':
+                raise Decision('clarify', '同一设置只能指定一次，多个参考图请重复使用 --image。')
+            seen.add(name)
     return p.parse_args()
 
 
-def complete(book,tag,dst,raw,frames=None):
+def complete(book,tag,dst,raw):
+    frames, size, delay = book.expected(tag)
     result = deliver(raw,dst)
-    if result['format'] != dst.suffix[1:] or result.get('animated') is False or (frames and result.get('frames')!=frames):
-        result.update(status='different_result', requested=dst.suffix[1:], requested_frames=frames,
+    expected = dst.suffix[1:]
+    differences = []
+    if result['format'] != expected:
+        differences.append('format')
+    if size not in (None, 'auto') and result.get('pixels') and result['pixels'] != list(map(int,size.split('x'))):
+        differences.append('size')
+    if expected == result['format'] == 'gif':
+        if not result['animated'] or (frames is not None and result['frames'] != frames):
+            differences.append('frame_count')
+        delays = result['delays_ms']
+        result['duration_ms'] = sum(delays) if None not in delays else None
+        if delay is not None:
+            wrong = [i for i, ms in enumerate(delays,1) if ms != delay]
+            if wrong:
+                differences.append('frame_duration_ms')
+                result['mismatched_frames'] = wrong
+        if None in (frames, size, delay):
+            result['verification_note'] = '旧回执缺少部分规格，仅核对已记录的字段。'
+    if differences:
+        result.update(status='different_result', requested=expected, requested_frames=frames,
+                      requested_size=size, requested_delay_ms=delay, differences=differences,
                       message='已保留实际文件，未按原要求完成。请确认是否接受，不自动重画。')
     else:
         result.update(status='delivered')
@@ -262,17 +302,19 @@ def main():
         emit(status='closed',resubmit=False)
         return
     if a.op=='fetch':
+        from contextlib import closing
         book = Receipts()
-        tag = a.receipt
-        fmt,url = book.get(tag)
-        dst = destination(a.output_dir,a.prefix or 'subnest-'+tag,fmt)
-        book.claim(tag)
-        try:
-            raw = download(url,lambda u:book.attach(tag,u))
-            complete(book,tag,dst,raw,book.frames(tag))
-        except Exception as exc:
-            book.pause(tag,exc)
-            raise
+        with closing(book.db):
+            tag = a.receipt
+            fmt,url = book.get(tag)
+            dst = destination(a.output_dir,a.prefix or 'subnest-'+tag,fmt)
+            book.claim(tag)
+            try:
+                raw = download(url,lambda u:book.attach(tag,u))
+                complete(book,tag,dst,raw)
+            except Exception as exc:
+                book.pause(tag,exc)
+                raise
         return
     if a.prompt and a.description:
         raise Decision('clarify','只需提供一份提示词。')
@@ -288,18 +330,28 @@ def main():
     book = Receipts()
     confirm = book.confirmation(dst, digest)
     if not a.submit:
-        emit(status='preview',model=a.model,format=a.format,frames=(a.num_frames or 9) if a.format=='gif' else None,size=a.size,images=1,refs=len(getattr(a,'image',[])),confirm=confirm,billing='提交后按 SubNest 账户计费。')
+        details = {}
+        if a.format == 'gif':
+            total = None
+            if a.output_size != 'auto':
+                w,h = map(int,a.output_size.split('x'))
+                total = w*h*a.num_frames*a.n
+            details = dict(frame_duration_ms=a.frame_duration, duration_ms=a.num_frames*a.frame_duration,
+                           total_pixels=total, gif_max_pixels=a.gif_max_pixels)
+        emit(status='preview',model=a.model,format=a.format,frames=a.num_frames,size=a.output_size,
+             images=a.n,refs=len(getattr(a,'image',[])),confirm=confirm,
+             billing='提交后按 SubNest 账户计费。',**details)
         return
     if a.confirm!=confirm:
         raise Decision('clarify','先预览并确认当前任务，参数或文件有变化时需重新确认。')
     token = key()
-    tag = book.begin(dst,a.model,digest,a.num_frames,confirm)
+    tag = book.begin(dst,a.model,digest,a.num_frames,confirm,size=a.output_size,delay_ms=a.frame_duration)
     try:
         rows = call(path,token,body,mime,lambda rid:book.identify(tag,rid))
         if len(rows)!=1 or not isinstance(rows[0],dict):
             raise Stop('未收到唯一图片结果。')
         raw = unpack(rows[0],book,tag)
-        complete(book,tag,dst,raw,a.num_frames)
+        complete(book,tag,dst,raw)
     except Exception as exc:
         book.pause(tag,exc)
         state = exc.state if isinstance(exc,Decision) else 'check_receipt'

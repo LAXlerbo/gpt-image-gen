@@ -212,6 +212,11 @@ class Receipts:
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             self.db.execute('CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, target TEXT, created INTEGER, model TEXT, fmt TEXT, rid TEXT, url TEXT, digest TEXT, frames INTEGER, state TEXT, tries INTEGER DEFAULT 0)')
+            columns = {row[1] for row in self.db.execute('PRAGMA table_info(orders)')}
+            if 'requested_size' not in columns:
+                self.db.execute('ALTER TABLE orders ADD COLUMN requested_size TEXT')
+            if 'delay_ms' not in columns:
+                self.db.execute('ALTER TABLE orders ADD COLUMN delay_ms INTEGER')
             self.db.execute('DELETE FROM orders WHERE created<=?',(int(time.time())-TTL,))
             # v1.1.0 used delivered for both delivery and checked closure. Snapshot
             # only pre-upgrade candidates; never infer failure from a missing file.
@@ -234,7 +239,7 @@ class Receipts:
             material += b'\x00checked-retry:' + previous[0].encode()
         return hashlib.sha256(material).hexdigest()[:16]
 
-    def begin(self,dst,model,digest,frames,confirmation):
+    def begin(self,dst,model,digest,frames,confirmation,*,size=None,delay_ms=None):
         tag=confirmation
         target=hashlib.sha256(os.fsencode(dst)).hexdigest()
         with self.db:
@@ -243,7 +248,10 @@ class Receipts:
                 raise Stop('请求状态已变化，请重新预览并确认。')
             if self.db.execute("SELECT 1 FROM orders WHERE id=? OR (state NOT IN ('delivered','different_result','closed_checked','closed_result') AND (target=? OR digest=?))",(tag,target,digest)).fetchone():
                 raise Stop('本次确认已使用或存在同内容未结任务。请核对 pending 和使用记录，不重复提交。')
-            self.db.execute("INSERT INTO orders VALUES(?,?,?,?,?,'','',?,?,'sending',0)",(tag,target,int(time.time()),model,dst.suffix[1:],digest,frames))
+            self.db.execute("""INSERT INTO orders
+                (id,target,created,model,fmt,rid,url,digest,frames,state,tries,requested_size,delay_ms)
+                VALUES(?,?,?,?,?,'','',?,?,'sending',0,?,?)""",
+                (tag,target,int(time.time()),model,dst.suffix[1:],digest,frames,size,delay_ms))
         return tag
 
     def attach(self,tag,url):
@@ -266,8 +274,8 @@ class Receipts:
             raise Stop('未找到可补领的链接，请在使用记录中核对该笔消费。')
         return row
 
-    def frames(self,tag):
-        return self.db.execute('SELECT frames FROM orders WHERE id=?',(tag,)).fetchone()[0]
+    def expected(self,tag):
+        return self.db.execute('SELECT frames,requested_size,delay_ms FROM orders WHERE id=?',(tag,)).fetchone()
 
     def pause(self,tag,exc):
         with self.db:
